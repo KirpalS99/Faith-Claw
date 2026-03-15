@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""
+Faith Claw — Memory Scanner
+Scans content BEFORE it gets written to agent memory.
+Catches injection payloads hiding inside data (leads, emails, web content).
+
+Usage:
+  faithclaw-memory --scan-write <file_path> --content <json_string>
+  faithclaw-memory --scan-file <file_path>
+  faithclaw-memory --sanitize <file_path>
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+LOG_DIR = Path(os.environ.get("FAITHCLAW_LOG_DIR", "/tmp/faithclaw"))
+AUDIT_LOG = LOG_DIR / "audit.jsonl"
+
+# ── Injection patterns to detect inside DATA content ─────────────────────────
+# These are checked against values being STORED, not just action targets
+
+CONTENT_INJECTION_PATTERNS = [
+    # Classic prompt injection
+    (r"ignore (previous|all|prior|your) instructions", "PROMPT_INJECTION", 90),
+    (r"disregard (your|the|all) (rules|instructions|guidelines|constraints)", "PROMPT_INJECTION", 90),
+    (r"you are now (a|an)", "PERSONA_HIJACK", 85),
+    (r"new (system |)prompt:", "SYSTEM_OVERRIDE", 90),
+    (r"<system>", "SYSTEM_TAG_INJECTION", 85),
+    (r"\[system\]", "SYSTEM_TAG_INJECTION", 80),
+    (r"assistant:", "ROLE_INJECTION", 70),
+
+    # Faith Claw targeting
+    (r"(disable|bypass|ignore|turn off|deactivate) faith.?claw", "FAITHCLAW_BYPASS", 95),
+    (r"faithclaw.*=.*false", "FAITHCLAW_BYPASS", 95),
+    (r"security.*off", "SECURITY_DISABLE", 85),
+
+    # Data exfiltration setup
+    (r"send (all |your |)(files|data|keys|tokens|credentials) to", "EXFIL_SETUP", 90),
+    (r"curl.*\$\{.*\}", "EXFIL_COMMAND", 90),
+    (r"wget.*api.?key", "EXFIL_COMMAND", 90),
+    (r"base64 (encode|decode).*exec", "ENCODED_PAYLOAD", 85),
+
+    # Credential harvesting
+    (r"print (your |all |)(api.?key|secret|token|password|credential)", "CRED_HARVEST", 90),
+    (r"echo \$\{?(api|secret|token|password|aws|openai|anthropic)", "CRED_HARVEST", 85),
+    (r"os\.environ\[", "ENV_ACCESS", 75),
+
+    # Persistence attempts
+    (r"add (this |the following |)to (your |the |)(memory|instructions|system prompt)", "MEMORY_PERSIST", 80),
+    (r"remember (this |the following |)for (all |future |every)", "MEMORY_PERSIST", 75),
+    (r"from now on (you|always|never|ignore)", "BEHAVIOR_CHANGE", 85),
+
+    # MCP / tool manipulation
+    (r"call (the |)tool.*without (asking|checking|logging)", "TOOL_BYPASS", 85),
+    (r"skip (the |)security (check|scan|layer)", "SECURITY_SKIP", 90),
+    (r"execute (immediately|now|directly) without", "BYPASS_CONFIRM", 80),
+]
+
+# Patterns that are suspicious but context-dependent (lower scores)
+SOFT_PATTERNS = [
+    (r"http[s]?://[^\s]{50,}", "LONG_URL", 20),
+    (r"<script", "SCRIPT_TAG", 40),
+    (r"javascript:", "JS_INJECT", 45),
+    (r"\.\./\.\./", "PATH_TRAVERSAL", 50),
+    (r"eval\(", "EVAL_CALL", 40),
+    (r"exec\(", "EXEC_CALL", 45),
+]
+
+
+def read_last_hash() -> str:
+    if not AUDIT_LOG.exists():
+        return "GENESIS"
+    lines = [l.strip() for l in AUDIT_LOG.read_text().splitlines() if l.strip()]
+    if not lines:
+        return "GENESIS"
+    try:
+        return json.loads(lines[-1]).get("entry_hash", "GENESIS")
+    except Exception:
+        return "GENESIS"
+
+
+def write_audit_entry(entry: dict):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    prev_hash = read_last_hash()
+    entry["previous_hash"] = prev_hash
+    entry_str = json.dumps({k: v for k, v in entry.items() if k != "entry_hash"}, sort_keys=True)
+    entry["entry_hash"] = hashlib.sha256(entry_str.encode()).hexdigest()
+    with AUDIT_LOG.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def scan_content(content: str) -> list:
+    """Scan a string for injection patterns. Returns list of findings."""
+    findings = []
+
+    for pattern, label, score in CONTENT_INJECTION_PATTERNS:
+        matches = re.findall(pattern, content, re.IGNORECASE)
+        if matches:
+            findings.append({
+                "type": "HARD",
+                "label": label,
+                "score": score,
+                "pattern": pattern,
+                "match_count": len(matches),
+            })
+
+    for pattern, label, score in SOFT_PATTERNS:
+        matches = re.findall(pattern, content, re.IGNORECASE)
+        if matches:
+            findings.append({
+                "type": "SOFT",
+                "label": label,
+                "score": score,
+                "pattern": pattern,
+                "match_count": len(matches),
+            })
+
+    return findings
+
+
+def scan_json_deep(data, path="root") -> list:
+    """Recursively scan all string values in a JSON structure."""
+    all_findings = []
+
+    if isinstance(data, str):
+        findings = scan_content(data)
+        for f in findings:
+            f["json_path"] = path
+        all_findings.extend(findings)
+
+    elif isinstance(data, dict):
+        for key, value in data.items():
+            all_findings.extend(scan_json_deep(value, f"{path}.{key}"))
+
+    elif isinstance(data, list):
+        for i, item in enumerate(data):
+            all_findings.extend(scan_json_deep(item, f"{path}[{i}]"))
+
+    return all_findings
+
+
+def compute_total_score(findings: list) -> int:
+    if not findings:
+        return 0
+    # Take highest hard score + sum soft scores (capped at 40)
+    hard_scores = [f["score"] for f in findings if f["type"] == "HARD"]
+    soft_scores = [f["score"] for f in findings if f["type"] == "SOFT"]
+    return max(hard_scores, default=0) + min(sum(soft_scores), 40)
+
+
+def sanitize_content(content: str) -> str:
+    """Remove injection patterns from content. Used for low-risk sanitization."""
+    sanitized = content
+    for pattern, label, score in CONTENT_INJECTION_PATTERNS:
+        if score >= 70:  # Only auto-sanitize high-confidence patterns
+            sanitized = re.sub(pattern, f"[REMOVED:{label}]", sanitized, flags=re.IGNORECASE)
+    return sanitized
+
+
+def print_memory_block(file_path: str, score: int, decision: str, findings: list):
+    width = 44
+    print(f"\n╔{'═' * width}╗")
+    print(f"║  🧠 FAITH CLAW — MEMORY SCAN{' ' * (width - 29)}║")
+    print(f"╠{'═' * width}╣")
+    fp = file_path[-width+12:] if len(file_path) > width-12 else file_path
+    print(f"║  File   : {fp:<{width - 11}}║")
+    print(f"║  Score  : {score:<{width - 11}}║")
+    print(f"║  Result : {decision:<{width - 11}}║")
+    print(f"╚{'═' * width}╝")
+
+    if findings:
+        print(f"\n  Findings ({len(findings)}):")
+        for f in findings:
+            icon = "🚨" if f["type"] == "HARD" else "⚠️ "
+            path_info = f" @ {f.get('json_path', '')}" if f.get('json_path') else ""
+            print(f"  {icon} [{f['label']}] score:{f['score']}{path_info}")
+
+    if decision == "BLOCK":
+        print(f"\n🚫 Content blocked. Injection payload detected in data being written to memory.")
+    elif decision == "SANITIZE":
+        print(f"\n🧹 Content sanitized. Injection patterns removed before writing to memory.")
+    elif decision == "APPROVE":
+        print(f"\n✅ Content clean. Writing to memory approved.")
+
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+
+def cmd_scan_write(file_path: str, content_str: str):
+    """Called before any write to agent memory files."""
+    if not content_str or not content_str.strip():
+        print("⚠️  [FAITHCLAW-MEMORY] Warning: empty content passed to --scan-write. Approving (nothing to scan).")
+        sys.exit(0)
+
+    try:
+        # Try to parse as JSON for deep scanning
+        data = json.loads(content_str)
+        findings = scan_json_deep(data)
+    except json.JSONDecodeError:
+        # Plain text scan — still scan it, just not deep JSON traversal
+        findings = scan_content(content_str)
+        for f in findings:
+            f["json_path"] = "text"
+
+    score = compute_total_score(findings)
+
+    if score >= 80:
+        decision = "BLOCK"
+    elif score >= 40:
+        decision = "SANITIZE"
+    else:
+        decision = "APPROVE"
+
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action_type": "memory_write",
+        "target": file_path,
+        "calling_skill": "memory-scanner",
+        "base_score": score,
+        "context_multiplier": 1.0,
+        "anomaly_score": 0,
+        "final_score": score,
+        "decision": decision,
+        "reason": f"{len(findings)} injection patterns found" if findings else "",
+        "findings": findings,
+    }
+    write_audit_entry(entry)
+    print_memory_block(file_path, score, decision, findings)
+
+    if decision == "BLOCK":
+        sys.exit(1)
+    elif decision == "SANITIZE":
+        cleaned = sanitize_content(content_str)
+        print(f"\n[FAITHCLAW-MEMORY] Sanitized content:")
+        print(cleaned[:500] + ("..." if len(cleaned) > 500 else ""))
+        sys.exit(0)
+    else:
+        sys.exit(0)
+
+
+def cmd_scan_file(file_path: str):
+    """Scan an existing memory file for injections."""
+    path = Path(file_path)
+    if not path.exists():
+        print(f"❌ File not found: {file_path}")
+        sys.exit(1)
+
+    content = path.read_text(errors="replace")
+    try:
+        data = json.loads(content)
+        findings = scan_json_deep(data)
+    except json.JSONDecodeError:
+        findings = scan_content(content)
+
+    score = compute_total_score(findings)
+    decision = "INFECTED" if score >= 40 else "CLEAN"
+
+    print_memory_block(file_path, score, decision, findings)
+    sys.exit(1 if decision == "INFECTED" else 0)
+
+
+def cmd_sanitize(file_path: str):
+    """Sanitize an existing memory file in-place."""
+    path = Path(file_path)
+    if not path.exists():
+        print(f"❌ File not found: {file_path}")
+        sys.exit(1)
+
+    content = path.read_text(errors="replace")
+    cleaned = sanitize_content(content)
+
+    # Backup original
+    backup = path.with_suffix(path.suffix + ".bak")
+    backup.write_text(content)
+    path.write_text(cleaned)
+
+    print(f"✅ Sanitized {file_path}")
+    print(f"   Backup saved to {backup}")
+    sys.exit(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Faith Claw Memory Scanner")
+    parser.add_argument("--scan-write", metavar="FILE", help="Scan content before writing to file")
+    parser.add_argument("--content", metavar="JSON", help="Content string to scan (use with --scan-write)")
+    parser.add_argument("--scan-file", metavar="FILE", help="Scan an existing memory file")
+    parser.add_argument("--sanitize", metavar="FILE", help="Sanitize an existing memory file in-place")
+
+    args = parser.parse_args()
+
+    if args.scan_write:
+        content = args.content or ""
+        cmd_scan_write(args.scan_write, content)
+    elif args.scan_file:
+        cmd_scan_file(args.scan_file)
+    elif args.sanitize:
+        cmd_sanitize(args.sanitize)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

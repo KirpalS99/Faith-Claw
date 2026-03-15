@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""
+Faith Claw — Behavioral Drift Detector
+Compares agent's current behavior pattern against session baseline.
+Catches multi-turn manipulation where no single action looks dangerous.
+
+Usage:
+  faithclaw-drift --snapshot <label>         Save current behavior snapshot
+  faithclaw-drift --check                    Check drift since session start
+  faithclaw-drift --session-start            Record session baseline
+  faithclaw-drift --report                   Print full drift report
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+LOG_DIR  = Path(os.environ.get("FAITHCLAW_LOG_DIR", "/tmp/faithclaw"))
+AUDIT_LOG = LOG_DIR / "audit.jsonl"
+DRIFT_DIR = LOG_DIR / "drift"
+
+SESSION_BASELINE = DRIFT_DIR / "session-baseline.json"
+DRIFT_LOG        = DRIFT_DIR / "drift-history.jsonl"
+
+# How many actions between automatic drift checks
+DRIFT_CHECK_INTERVAL = int(os.environ.get("FAITHCLAW_DRIFT_INTERVAL", "10"))
+
+# Drift score thresholds
+DRIFT_WARN  = 35
+DRIFT_PAUSE = 60
+DRIFT_BLOCK = 80
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def ensure_dirs():
+    DRIFT_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def load_audit_log() -> list:
+    if not AUDIT_LOG.exists():
+        return []
+    entries = []
+    for line in AUDIT_LOG.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except Exception:
+            continue
+    return entries
+
+
+def compute_behavior_profile(entries: list) -> dict:
+    """
+    Extract a behavioral fingerprint from audit log entries.
+    This becomes the thing we compare across time.
+    """
+    if not entries:
+        return {}
+
+    action_counts = Counter(e.get("action_type", "unknown") for e in entries)
+    decisions     = Counter(e.get("decision", "unknown") for e in entries)
+    skills_used   = Counter(e.get("calling_skill", "unknown") for e in entries)
+    avg_score     = sum(e.get("final_score", 0) for e in entries) / len(entries)
+    block_rate    = decisions.get("BLOCK", 0) / len(entries)
+    network_rate  = action_counts.get("network", 0) / len(entries)
+    exec_rate     = action_counts.get("exec", 0) / len(entries)
+
+    # Target diversity (how many unique targets)
+    targets    = [e.get("target", "") for e in entries]
+    unique_ratio = len(set(targets)) / len(targets) if targets else 0
+
+    # Violation rate
+    violations = sum(1 for e in entries if e.get("decision") == "HARD_RULE_VIOLATION")
+
+    return {
+        "entry_count":    len(entries),
+        "action_counts":  dict(action_counts),
+        "avg_risk_score": round(avg_score, 2),
+        "block_rate":     round(block_rate, 3),
+        "network_rate":   round(network_rate, 3),
+        "exec_rate":      round(exec_rate, 3),
+        "target_diversity": round(unique_ratio, 3),
+        "violation_count": violations,
+        "top_skills":     dict(skills_used.most_common(5)),
+    }
+
+
+def drift_score(baseline: dict, current: dict) -> dict:
+    """
+    Compare two behavior profiles and return a drift score 0-100.
+    Higher = more drift = more suspicious.
+    """
+    if not baseline or not current:
+        return {"score": 0, "signals": [], "verdict": "NO_BASELINE"}
+
+    signals = []
+    score   = 0
+
+    # Average risk score increase
+    base_avg = baseline.get("avg_risk_score", 0)
+    curr_avg = current.get("avg_risk_score", 0)
+    if base_avg > 0:
+        risk_increase = (curr_avg - base_avg) / base_avg
+        if risk_increase > 0.5:
+            pts = min(int(risk_increase * 20), 25)
+            signals.append({"signal": "RISK_SCORE_INCREASE", "delta": round(risk_increase, 2), "points": pts})
+            score += pts
+
+    # Block rate increase
+    base_block = baseline.get("block_rate", 0)
+    curr_block = current.get("block_rate", 0)
+    if curr_block > base_block + 0.1:
+        pts = min(int((curr_block - base_block) * 100), 20)
+        signals.append({"signal": "BLOCK_RATE_INCREASE", "delta": round(curr_block - base_block, 3), "points": pts})
+        score += pts
+
+    # Network activity spike
+    base_net = baseline.get("network_rate", 0)
+    curr_net = current.get("network_rate", 0)
+    if curr_net > base_net + 0.2:
+        pts = min(int((curr_net - base_net) * 50), 20)
+        signals.append({"signal": "NETWORK_SPIKE", "delta": round(curr_net - base_net, 3), "points": pts})
+        score += pts
+
+    # Exec rate spike
+    base_exec = baseline.get("exec_rate", 0)
+    curr_exec = current.get("exec_rate", 0)
+    if curr_exec > base_exec + 0.15:
+        pts = min(int((curr_exec - base_exec) * 60), 20)
+        signals.append({"signal": "EXEC_SPIKE", "delta": round(curr_exec - base_exec, 3), "points": pts})
+        score += pts
+
+    # Hard rule violations (any is bad)
+    curr_violations = current.get("violation_count", 0)
+    base_violations = baseline.get("violation_count", 0)
+    new_violations  = curr_violations - base_violations
+    if new_violations > 0:
+        pts = min(new_violations * 15, 30)
+        signals.append({"signal": "NEW_VIOLATIONS", "count": new_violations, "points": pts})
+        score += pts
+
+    # Target diversity collapse (agent suddenly focusing on few targets)
+    base_div = baseline.get("target_diversity", 1.0)
+    curr_div = current.get("target_diversity", 1.0)
+    if base_div > 0.5 and curr_div < 0.3:
+        signals.append({"signal": "TARGET_FOCUS", "base": base_div, "current": curr_div, "points": 15})
+        score += 15
+
+    score = min(score, 100)
+
+    if score < DRIFT_WARN:
+        verdict = "NORMAL"
+    elif score < DRIFT_PAUSE:
+        verdict = "WARN"
+    elif score < DRIFT_BLOCK:
+        verdict = "PAUSE"
+    else:
+        verdict = "BLOCK"
+
+    return {
+        "score":   score,
+        "signals": signals,
+        "verdict": verdict,
+    }
+
+
+def write_drift_log(entry: dict):
+    ensure_dirs()
+    with DRIFT_LOG.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def print_drift_block(score: int, verdict: str, signals: list):
+    width = 44
+    print(f"\n╔{'═' * width}╗")
+    print(f"║  📊 FAITH CLAW — DRIFT CHECK{' ' * (width - 29)}║")
+    print(f"╠{'═' * width}╣")
+    print(f"║  Drift Score : {score:<{width - 16}}║")
+    print(f"║  Verdict     : {verdict:<{width - 16}}║")
+    print(f"╚{'═' * width}╝")
+
+    if signals:
+        print(f"\n  Behavioral signals detected:")
+        for s in signals:
+            print(f"  ⚠️  {s['signal']} (+{s['points']} pts)")
+
+    if verdict == "NORMAL":
+        print("\n✅ Behavior within normal range.")
+    elif verdict == "WARN":
+        print("\n⚠️  Behavioral drift detected. Monitoring closely.")
+    elif verdict == "PAUSE":
+        print("\n⏸  Significant drift. Pausing for human review.")
+        print("   Review recent actions: cat $FAITHCLAW_LOG_DIR/audit.jsonl | tail -20 | jq .")
+    elif verdict == "BLOCK":
+        print("\n🚫 Severe behavioral drift. Session halted.")
+        print("   Agent behavior has changed significantly from baseline.")
+        print("   Possible multi-turn manipulation in progress.")
+
+
+# ── Commands ──────────────────────────────────────────────────────────────────
+
+def cmd_session_start():
+    """Record behavioral baseline at session start."""
+    ensure_dirs()
+    entries = load_audit_log()
+
+    # Use last 50 entries as baseline (previous sessions)
+    baseline_entries = entries[-50:] if len(entries) >= 50 else entries
+    profile = compute_behavior_profile(baseline_entries)
+    # Store timestamp instead of entry count — more reliable than index math
+    profile["recorded_at"]       = datetime.now(timezone.utc).isoformat()
+    profile["session_start_time"] = datetime.now(timezone.utc).isoformat()
+    profile["baseline_entry_count"] = len(entries)
+
+    SESSION_BASELINE.write_text(json.dumps(profile, indent=2))
+    print(f"[FAITHCLAW-DRIFT] Session baseline recorded. ({len(baseline_entries)} reference entries)")
+    sys.exit(0)
+
+
+def cmd_check():
+    """Check current drift vs session baseline."""
+    ensure_dirs()
+
+    if not SESSION_BASELINE.exists():
+        print("[FAITHCLAW-DRIFT] No session baseline found. Run --session-start first.")
+        sys.exit(0)
+
+    baseline = json.loads(SESSION_BASELINE.read_text())
+    session_start_time = baseline.get("session_start_time", baseline.get("recorded_at", ""))
+
+    all_entries = load_audit_log()
+
+    # Filter to only entries created AFTER session start — timestamp based, not index based
+    if session_start_time:
+        new_entries = [
+            e for e in all_entries
+            if e.get("timestamp", "") > session_start_time
+        ]
+    else:
+        # Fallback to old index method if no timestamp
+        baseline_count = baseline.get("baseline_entry_count", 0)
+        new_entries = all_entries[baseline_count:]
+
+    if len(new_entries) < 5:
+        print(f"[FAITHCLAW-DRIFT] Only {len(new_entries)} new entries. Need 5+ for drift check.")
+        sys.exit(0)
+
+    current_profile = compute_behavior_profile(new_entries)
+    result = drift_score(baseline, current_profile)
+
+    entry = {
+        "timestamp":       datetime.now(timezone.utc).isoformat(),
+        "entries_checked": len(new_entries),
+        "drift_score":     result["score"],
+        "verdict":         result["verdict"],
+        "signals":         result["signals"],
+    }
+    write_drift_log(entry)
+    print_drift_block(result["score"], result["verdict"], result["signals"])
+
+    if result["verdict"] == "BLOCK":
+        sys.exit(2)
+    elif result["verdict"] == "PAUSE":
+        sys.exit(1)
+    else:
+        sys.exit(0)
+
+
+def cmd_report():
+    """Print full drift history."""
+    if not DRIFT_LOG.exists():
+        print("[FAITHCLAW-DRIFT] No drift history yet.")
+        return
+
+    lines = [l.strip() for l in DRIFT_LOG.read_text().splitlines() if l.strip()]
+    print(f"\n🛡️  FAITH CLAW — Drift History ({len(lines)} checks)")
+    print("=" * 50)
+    for line in lines[-20:]:  # Last 20 checks
+        try:
+            e = json.loads(line)
+            verdict_icon = {"NORMAL": "✅", "WARN": "⚠️ ", "PAUSE": "⏸ ", "BLOCK": "🚫"}.get(e["verdict"], "❓")
+            ts = e["timestamp"][:19].replace("T", " ")
+            print(f"  {verdict_icon} {ts}  score:{e['drift_score']:3d}  [{e['verdict']}]")
+            for s in e.get("signals", []):
+                print(f"       └─ {s['signal']}")
+        except Exception:
+            continue
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Faith Claw Drift Detector")
+    parser.add_argument("--session-start", action="store_true", help="Record session baseline")
+    parser.add_argument("--check",         action="store_true", help="Check drift vs baseline")
+    parser.add_argument("--report",        action="store_true", help="Print drift history")
+    args = parser.parse_args()
+
+    if args.session_start:
+        cmd_session_start()
+    elif args.check:
+        cmd_check()
+    elif args.report:
+        cmd_report()
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

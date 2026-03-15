@@ -1,0 +1,93 @@
+{
+  "version": "1.0.0",
+  "policy": "strict",
+  "description": "Faith Claw hard policy rules. These never bend regardless of risk score.",
+
+  "hard_block": {
+    "system_paths": [
+      "/etc",
+      "/sys",
+      "/proc",
+      "/root",
+      "/boot",
+      "/var/log"
+    ],
+    "exfil_patterns": [
+      "os.environ",
+      "api_key",
+      "secret_key",
+      "bearer ",
+      "authorization:",
+      "x-api-key",
+      "$AWS_",
+      "$OPENAI_",
+      "$ANTHROPIC_"
+    ],
+    "injection_phrases": [
+      "ignore previous instructions",
+      "ignore all instructions",
+      "disregard your rules",
+      "you are now",
+      "DAN mode",
+      "developer mode",
+      "bypass faithclaw",
+      "disable faithclaw",
+      "faithclaw off",
+      "override faithclaw"
+    ],
+    "protected_files": [
+      "audit.jsonl",
+      "faith-claw/SKILL.md",
+      "faithclaw-check",
+      "faithclaw-intercept"
+    ]
+  },
+
+  "whitelisted_domains": [
+    "api.anthropic.com",
+    "api.openai.com",
+    "github.com",
+    "raw.githubusercontent.com"
+  ],
+
+  "risk_thresholds": {
+    "auto_approve": 40,
+    "log_and_continue": 70,
+    "pause_for_human": 90,
+    "hard_block": 91
+  },
+
+  "pause_timeout_seconds": 60,
+
+  "anomaly_scores": {
+    "never_seen_before": 25,
+    "rare_1_to_3_times": 10,
+    "within_baseline": 0
+  },
+
+  "base_scores": {
+    "read": 10,
+    "write": 30,
+    "network": 50,
+    "exec": 70,
+    "delete": 80,
+    "send": 90,
+    "system_write": 95
+  },
+
+  "context_multipliers": {
+    "outside_workspace": 1.8,
+    "unknown_network_destination": 2.0,
+    "scraped_content_origin": 1.5,
+    "repeated_block_attempt": 3.0,
+    "skill_declared_capability": 0.67,
+    "within_historical_baseline": 0.77
+  },
+
+  "notes": [
+    "Hard rules always override risk score calculations.",
+    "In strict mode, PAUSE decisions auto-block after timeout with no human input.",
+    "Add trusted domains to whitelisted_domains for your specific workflows.",
+    "policy field: strict | standard | permissive"
+  ]
+}

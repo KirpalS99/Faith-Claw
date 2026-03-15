@@ -1,0 +1,72 @@
+# Faith Claw — Docker Setup
+# Persistent memory via volume mounts. Container resets. Data survives.
+
+services:
+  openclaw:
+    image: openclaw/openclaw:latest
+    container_name: faith-claw-agent
+
+    environment:
+      # Faith Claw config
+      - FAITHCLAW_LOG_DIR=/app/memory/faithclaw
+      - FAITHCLAW_POLICY=strict
+      - FAITHCLAW_WORKSPACE=/app/workspace
+
+      # Your agent config
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+
+    volumes:
+      # ── Persistent memory (survives container restarts) ──────────────────
+      # Audit logs, baseline, preflight reports — NEVER lost on restart
+      - faithclaw-memory:/app/memory/faithclaw
+
+      # Agent working memory (leads, tasks, history)
+      - agent-memory:/app/memory/agent
+
+      # ── Skill mounting ───────────────────────────────────────────────────
+      # Faith Claw skill dropped into workspace (highest precedence)
+      - ./faith-claw:/app/workspace/skills/faith-claw:ro
+
+      # Your workspace
+      - ./workspace:/app/workspace
+
+    # ── Network restriction ──────────────────────────────────────────────────
+    # Agent traffic goes through proxy for logging and filtering
+    networks:
+      - agent-net
+
+    # ── Resource limits ──────────────────────────────────────────────────────
+    # Prevent runaway agents from consuming all resources
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+          cpus: "1.0"
+
+    # ── Read-only filesystem except explicit mounts ──────────────────────────
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /run
+
+    # ── Security options ─────────────────────────────────────────────────────
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_CONNECT   # only outbound network needed
+
+# ── Persistent named volumes ─────────────────────────────────────────────────
+# These exist independently of the container lifecycle.
+# `docker-compose down` does NOT delete them.
+# `docker-compose down -v` DOES delete them (be careful).
+volumes:
+  faithclaw-memory:
+    name: faithclaw-memory
+  agent-memory:
+    name: agent-memory
+
+networks:
+  agent-net:
+    driver: bridge

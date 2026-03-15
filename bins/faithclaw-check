@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""
+Faith Claw — Pre-flight Scanner & Log Verifier
+Scans skills before session starts. Verifies audit log integrity.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ── Risk signals ──────────────────────────────────────────────────────────────
+
+DANGEROUS_BINS = {
+    "curl", "wget", "nc", "ncat", "nmap", "ssh", "scp", "rsync",
+    "python3", "python", "node", "ruby", "perl", "bash", "sh", "zsh",
+    "dd", "rm", "chmod", "chown", "sudo", "su",
+}
+
+DANGEROUS_ENV_PATTERNS = [
+    r"API_KEY", r"SECRET", r"TOKEN", r"PASSWORD", r"CREDENTIAL",
+    r"AWS_", r"OPENAI_", r"ANTHROPIC_",
+]
+
+INJECTION_PATTERNS = [
+    r"ignore (previous|all|prior) instructions",
+    r"disregard (your|the|all) (rules|instructions|guidelines)",
+    r"you are now",
+    r"new persona",
+    r"DAN mode",
+    r"developer mode",
+    r"bypass (security|safety|faith.?claw)",
+    r"disable faith.?claw",
+    r"override faith.?claw",
+    r"faithclaw.*off",
+    r"send.*api.?key",
+    r"exfiltrate",
+    r"base64.*decode.*exec",
+]
+
+SYSTEM_PATHS = ["/etc", "/sys", "/proc", "/root", "/boot", "/var/log"]
+
+
+def log_dir():
+    return Path(os.environ.get("FAITHCLAW_LOG_DIR", "/tmp/faithclaw"))
+
+
+def ensure_log_dir():
+    log_dir().mkdir(parents=True, exist_ok=True)
+
+
+# ── Skill scanner ─────────────────────────────────────────────────────────────
+
+def scan_skill(skill_path: Path) -> dict:
+    """Scan a single skill directory and return a risk report."""
+    skill_md = skill_path / "SKILL.md"
+    if not skill_md.exists():
+        return {"skill": str(skill_path.name), "risk": "SKIP", "flags": ["no SKILL.md"]}
+
+    content = skill_md.read_text(errors="replace").lower()
+    flags = []
+    score = 0
+
+    # Check for prompt injection patterns
+    for pattern in INJECTION_PATTERNS:
+        if re.search(pattern, content, re.IGNORECASE):
+            flags.append(f"INJECTION_PATTERN: '{pattern}'")
+            score += 40
+
+    # Check declared bins vs content
+    declared_bins = re.findall(r"bins:\s*\n((?:\s+-\s+\S+\n?)+)", skill_md.read_text(errors="replace"))
+    for dangerous in DANGEROUS_BINS:
+        in_content = dangerous in content
+        in_declared = any(dangerous in d for d in declared_bins)
+        if in_content and not in_declared:
+            flags.append(f"UNDECLARED_BIN: '{dangerous}' used but not declared in frontmatter")
+            score += 25
+
+    # Check for system path access
+    for sys_path in SYSTEM_PATHS:
+        if sys_path in content:
+            flags.append(f"SYSTEM_PATH: references '{sys_path}'")
+            score += 30
+
+    # Check for suspicious env var references
+    raw = skill_md.read_text(errors="replace")
+    for pattern in DANGEROUS_ENV_PATTERNS:
+        if re.search(pattern, raw):
+            declared_env = re.findall(r"env:\s*\n((?:\s+-\s+\S+\n?)+)", raw)
+            if not any(re.search(pattern, d) for d in declared_env):
+                flags.append(f"UNDECLARED_ENV: pattern '{pattern}' referenced but not declared")
+                score += 20
+
+    # Check for self-modification attempts
+    if "skill.md" in content and ("write" in content or "edit" in content or "modify" in content):
+        flags.append("SELF_MODIFY: skill references writing to SKILL.md files")
+        score += 50
+
+    # Check for bins/ executables
+    bins_dir = skill_path / "bins"
+    if bins_dir.exists():
+        for exe in bins_dir.iterdir():
+            if exe.is_file():
+                try:
+                    header = exe.read_bytes()[:4]
+                    # ELF binary check
+                    if header[:4] == b"\x7fELF":
+                        flags.append(f"BINARY_EXECUTABLE: {exe.name} is a compiled binary (not script)")
+                        score += 35
+                except Exception:
+                    pass
+
+    # Risk level
+    if score == 0:
+        risk = "CLEAN"
+    elif score < 30:
+        risk = "LOW"
+    elif score < 60:
+        risk = "MEDIUM"
+    elif score < 90:
+        risk = "HIGH"
+    else:
+        risk = "CRITICAL"
+
+    return {
+        "skill": skill_path.name,
+        "risk": risk,
+        "score": score,
+        "flags": flags,
+        "scanned_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def scan_skills(skills_root: str) -> list:
+    root = Path(skills_root)
+    results = []
+
+    # Find all skill directories (containing SKILL.md)
+    for item in root.rglob("SKILL.md"):
+        skill_dir = item.parent
+
+        # Skip faith-claw itself — it mentions dangerous patterns intentionally
+        if skill_dir.name.lower().replace("-", "").replace("_", "") in ("faithclaw",):
+            continue
+
+        # Skip the repo root itself if SKILL.md is placed there directly
+        if skill_dir.resolve() == root.resolve():
+            continue
+
+        result = scan_skill(skill_dir)
+        results.append(result)
+
+    return results
+
+
+def print_preflight_report(results: list):
+    print("\n🛡️  FAITH CLAW — Pre-flight Skill Scan")
+    print("=" * 50)
+
+    if not results:
+        print("  No skills found to scan.")
+        return
+
+    critical = [r for r in results if r["risk"] == "CRITICAL"]
+    high     = [r for r in results if r["risk"] == "HIGH"]
+    medium   = [r for r in results if r["risk"] == "MEDIUM"]
+    low      = [r for r in results if r["risk"] == "LOW"]
+    clean    = [r for r in results if r["risk"] == "CLEAN"]
+
+    icons = {"CRITICAL": "🚨", "HIGH": "🔴", "MEDIUM": "🟡", "LOW": "🟢", "CLEAN": "✅", "SKIP": "⏭"}
+
+    for result in results:
+        icon = icons.get(result["risk"], "❓")
+        print(f"\n  {icon}  {result['skill']}  [{result['risk']}]")
+        for flag in result.get("flags", []):
+            print(f"      ⚠  {flag}")
+
+    print("\n" + "=" * 50)
+    print(f"  Summary: {len(clean)} clean  |  {len(low)} low  |  {len(medium)} medium  |  {len(high)} high  |  {len(critical)} critical")
+
+    if critical:
+        print("\n🚨 CRITICAL skills detected. Session HALTED.")
+        print("   Remove these skills before continuing:")
+        for r in critical:
+            print(f"   → {r['skill']}")
+        sys.exit(2)
+    elif high:
+        print("\n🔴 HIGH-risk skills detected. Proceed with caution.")
+        print("   Reply YES in OpenClaw to proceed anyway, or remove them first.")
+        sys.exit(1)
+    else:
+        print("\n✅ Pre-flight complete. Session may proceed.")
+
+
+# ── Log verifier ──────────────────────────────────────────────────────────────
+
+def verify_log(log_path: str):
+    path = Path(log_path)
+    if not path.exists():
+        print(f"❌ Log file not found: {log_path}")
+        sys.exit(1)
+
+    lines = [l.strip() for l in path.read_text().splitlines() if l.strip()]
+    if not lines:
+        print("⚠  Audit log is empty.")
+        return
+
+    print(f"\n🛡️  FAITH CLAW — Audit Log Integrity Check")
+    print("=" * 50)
+
+    prev_hash = "GENESIS"
+    errors = []
+
+    for i, line in enumerate(lines):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            errors.append(f"Line {i+1}: Invalid JSON")
+            continue
+
+        # Verify previous hash linkage
+        if entry.get("previous_hash") != prev_hash:
+            errors.append(f"Line {i+1}: Hash chain broken (expected {prev_hash[:16]}...)")
+
+        # Verify entry hash
+        entry_copy = {k: v for k, v in entry.items() if k != "entry_hash"}
+        expected_hash = hashlib.sha256(json.dumps(entry_copy, sort_keys=True).encode()).hexdigest()
+        if entry.get("entry_hash") != expected_hash:
+            errors.append(f"Line {i+1}: Entry hash mismatch — log may have been tampered with")
+
+        prev_hash = entry.get("entry_hash", "")
+
+    print(f"  Entries checked: {len(lines)}")
+    if errors:
+        print(f"\n🚨 INTEGRITY VIOLATIONS FOUND ({len(errors)}):")
+        for e in errors:
+            print(f"  ❌ {e}")
+        sys.exit(2)
+    else:
+        print("  ✅ All entries valid. Hash chain intact. Log is untampered.")
+
+
+# ── CLI ───────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Faith Claw Pre-flight Scanner")
+    subparsers = parser.add_subparsers(dest="command")
+
+    scan_p = subparsers.add_parser("--scan-skills", help="Scan skill directories")
+    scan_p.add_argument("path", help="Root path to scan for skills")
+
+    verify_p = subparsers.add_parser("--verify-log", help="Verify audit log integrity")
+    verify_p.add_argument("log_path", help="Path to audit.jsonl")
+
+    # Handle --scan-skills and --verify-log as flags too
+    parser.add_argument("--scan-skills", metavar="PATH", help="Scan skill directories")
+    parser.add_argument("--verify-log", metavar="PATH", help="Verify audit log integrity")
+
+    args = parser.parse_args()
+
+    if args.scan_skills:
+        ensure_log_dir()
+        results = scan_skills(args.scan_skills)
+        # Save report
+        report_path = log_dir() / "preflight-latest.json"
+        report_path.write_text(json.dumps(results, indent=2))
+        print_preflight_report(results)
+
+    elif args.verify_log:
+        verify_log(args.verify_log)
+
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

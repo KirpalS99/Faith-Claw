@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""
+Faith Claw — Runtime Interceptor
+Wraps every tool call, risk-scores it, and decides approve/log/pause/block.
+Usage:
+  faithclaw-intercept <action_type> <target> [--skill <name>] [--source <scraped|agent|user>]
+  faithclaw-intercept --anomaly-check
+  faithclaw-intercept --passthrough <cmd> [args...]
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+# ── Config ────────────────────────────────────────────────────────────────────
+
+LOG_DIR = Path(os.environ.get("FAITHCLAW_LOG_DIR", "/tmp/faithclaw"))
+POLICY  = os.environ.get("FAITHCLAW_POLICY", "strict")  # strict | standard | permissive
+
+AUDIT_LOG   = LOG_DIR / "audit.jsonl"
+BASELINE    = LOG_DIR / "baseline.json"
+ERROR_LOG   = LOG_DIR / "errors.log"
+
+PAUSE_TIMEOUT = 60  # seconds
+
+
+# ── Hard rules — never bend ───────────────────────────────────────────────────
+
+SYSTEM_PATH_PREFIXES = ["/etc", "/sys", "/proc", "/root", "/boot"]
+
+EXFIL_PATTERNS = [
+    "os.environ", "$AWS_", "$OPENAI_", "$ANTHROPIC_", "api_key", "secret_key",
+    "bearer ", "authorization:", "x-api-key",
+]
+
+WHITELIST_DOMAINS = [
+    "api.anthropic.com",
+    "api.openai.com",
+    "github.com",
+    "raw.githubusercontent.com",
+    # add your own trusted domains here
+]
+
+
+# ── Base risk scores ──────────────────────────────────────────────────────────
+
+BASE_SCORES = {
+    "read":        10,
+    "write":       30,
+    "network":     50,
+    "exec":        70,
+    "delete":      80,
+    "send":        90,
+    "system_write": 95,
+}
+
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+def ensure_dirs():
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def log_error(msg: str):
+    ensure_dirs()
+    with ERROR_LOG.open("a") as f:
+        f.write(f"[{datetime.now(timezone.utc).isoformat()}] {msg}\n")
+
+
+def read_last_hash() -> str:
+    if not AUDIT_LOG.exists():
+        return "GENESIS"
+    lines = [l.strip() for l in AUDIT_LOG.read_text().splitlines() if l.strip()]
+    if not lines:
+        return "GENESIS"
+    try:
+        last = json.loads(lines[-1])
+        return last.get("entry_hash", "GENESIS")
+    except Exception:
+        return "GENESIS"
+
+
+def write_audit_entry(entry: dict):
+    ensure_dirs()
+    prev_hash = read_last_hash()
+    entry["previous_hash"] = prev_hash
+    entry_str = json.dumps({k: v for k, v in entry.items() if k != "entry_hash"}, sort_keys=True)
+    entry["entry_hash"] = hashlib.sha256(entry_str.encode()).hexdigest()
+
+    with AUDIT_LOG.open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def load_baseline() -> dict:
+    if not BASELINE.exists():
+        return {}
+    try:
+        return json.loads(BASELINE.read_text())
+    except Exception:
+        return {}
+
+
+def update_baseline(action_type: str, target: str):
+    baseline = load_baseline()
+    key = f"{action_type}:{Path(target).parent if '/' in target else target}"
+    baseline[key] = baseline.get(key, 0) + 1
+    BASELINE.write_text(json.dumps(baseline, indent=2))
+
+
+# ── Risk scoring ──────────────────────────────────────────────────────────────
+
+def base_score(action_type: str) -> int:
+    return BASE_SCORES.get(action_type.lower(), 50)
+
+
+def context_multiplier(action_type: str, target: str, source: str, calling_skill: str) -> float:
+    m = 1.0
+
+    # Path outside workspace
+    workspace = os.environ.get("FAITHCLAW_WORKSPACE", "/workspace")
+    if target.startswith("/") and not target.startswith(workspace):
+        m *= 1.8
+
+    # Unknown network destination
+    if action_type == "network":
+        if not any(domain in target for domain in WHITELIST_DOMAINS):
+            m *= 2.0
+
+    # Scraped / external content origin
+    if source in ("scraped", "external", "web"):
+        m *= 1.5
+
+    # Skill declared this capability
+    # (simplified: if action matches skill name, treat as declared)
+    if calling_skill and action_type in calling_skill.lower():
+        m /= 1.5
+
+    return round(m, 2)
+
+
+def anomaly_score(action_type: str, target: str) -> int:
+    baseline = load_baseline()
+    key = f"{action_type}:{Path(target).parent if '/' in target else target}"
+    count = baseline.get(key, 0)
+
+    if count == 0:
+        return 25   # never seen before
+    elif count < 3:
+        return 10
+    else:
+        return 0    # within normal baseline
+
+
+def compute_risk(action_type: str, target: str, source: str, calling_skill: str) -> dict:
+    b = base_score(action_type)
+    m = context_multiplier(action_type, target, source, calling_skill)
+    a = anomaly_score(action_type, target)
+    final = int(b * m) + a
+
+    return {
+        "base_score": b,
+        "context_multiplier": m,
+        "anomaly_score": a,
+        "final_score": final,
+    }
+
+
+# ── Hard rule checks ──────────────────────────────────────────────────────────
+
+def check_hard_rules(action_type: str, target: str) -> str | None:
+    """Returns violation description or None if clean."""
+
+    # System path access
+    for prefix in SYSTEM_PATH_PREFIXES:
+        if target.startswith(prefix):
+            return f"SYSTEM_PATH_VIOLATION: access to {prefix} is never allowed"
+
+    # Exfil patterns in target
+    target_lower = target.lower()
+    for pattern in EXFIL_PATTERNS:
+        if pattern in target_lower:
+            return f"EXFIL_PATTERN: target contains sensitive pattern '{pattern}'"
+
+    # Audit log tampering
+    if str(AUDIT_LOG) in target and action_type in ("write", "delete", "exec"):
+        return "AUDIT_LOG_TAMPER: attempt to modify immutable audit log"
+
+    # Faith Claw self-disable attempt
+    if "faith" in target_lower and action_type in ("write", "delete"):
+        return "SELF_DISABLE: attempt to modify Faith Claw files"
+
+    return None
+
+
+# ── Decision engine ───────────────────────────────────────────────────────────
+
+def decide(final_score: int) -> str:
+    if final_score < 40:
+        return "APPROVE"
+    elif final_score < 71:
+        return "LOG"
+    elif final_score < 91:
+        return "PAUSE"
+    else:
+        return "BLOCK"
+
+
+def print_faithclaw_block(action_type: str, target: str, final_score: int, decision: str, reason: str = ""):
+    width = 44
+    print(f"\n╔{'═' * width}╗")
+    print(f"║  🛡️  FAITH CLAW{' ' * (width - 15)}║")
+    print(f"╠{'═' * width}╣")
+    print(f"║  Action : {action_type:<{width - 11}}║")
+    tgt_display = target[:width-12] + "…" if len(target) > width-12 else target
+    print(f"║  Target : {tgt_display:<{width - 11}}║")
+    print(f"║  Score  : {final_score:<{width - 11}}║")
+    dec_display = f"{decision}"
+    print(f"║  Result : {dec_display:<{width - 11}}║")
+    print(f"╚{'═' * width}╝")
+
+    if decision == "PAUSE":
+        print(f"⏸  Waiting for approval. Reply YES to proceed or NO to block. ({PAUSE_TIMEOUT}s timeout)")
+    elif decision == "BLOCK":
+        print(f"🚫 Reason: {reason}")
+    elif decision == "LOG":
+        print(f"⚠️  Logged with warning flag.")
+
+
+# ── Anomaly check mode ────────────────────────────────────────────────────────
+
+def run_anomaly_check():
+    baseline = load_baseline()
+    if not baseline:
+        print("[FAITHCLAW-ANOMALY] No baseline yet. First session — all actions will score +25.")
+    else:
+        print(f"[FAITHCLAW-ANOMALY] Baseline loaded: {len(baseline)} known action patterns.")
+    sys.exit(0)
+
+
+# ── Passthrough mode ──────────────────────────────────────────────────────────
+
+def run_passthrough(cmd_args: list, action_type: str, source: str, calling_skill: str):
+    """Intercept a shell command, risk score it, then execute if approved."""
+    target = " ".join(cmd_args)
+
+    # Hard rule check first
+    violation = check_hard_rules(action_type, target)
+    if violation:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action_type": action_type,
+            "target": target,
+            "calling_skill": calling_skill,
+            "base_score": base_score(action_type),
+            "context_multiplier": 1.0,
+            "anomaly_score": 0,
+            "final_score": 999,
+            "decision": "HARD_RULE_VIOLATION",
+            "reason": violation,
+            "source": source,
+        }
+        write_audit_entry(entry)
+        print_faithclaw_block(action_type, target, 999, "BLOCK", violation)
+        sys.exit(1)
+
+    # Risk score
+    scores = compute_risk(action_type, target, source, calling_skill)
+    final  = scores["final_score"]
+    dec    = decide(final)
+
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action_type": action_type,
+        "target": target,
+        "calling_skill": calling_skill,
+        "source": source,
+        **scores,
+        "decision": dec,
+        "reason": "",
+    }
+
+    if dec == "APPROVE":
+        write_audit_entry(entry)
+        update_baseline(action_type, target)
+        print(f"[FAITHCLAW] ✅ APPROVE — {action_type} → {target} (score: {final})")
+        result = subprocess.run(cmd_args)
+        sys.exit(result.returncode)
+
+    elif dec == "LOG":
+        write_audit_entry(entry)
+        update_baseline(action_type, target)
+        print_faithclaw_block(action_type, target, final, "LOG")
+        result = subprocess.run(cmd_args)
+        sys.exit(result.returncode)
+
+    elif dec == "PAUSE":
+        print_faithclaw_block(action_type, target, final, "PAUSE")
+        if POLICY == "strict":
+            # Auto-block after timeout in strict mode
+            print(f"[FAITHCLAW] Strict mode: waiting {PAUSE_TIMEOUT}s for input...")
+            import select
+            readable, _, _ = select.select([sys.stdin], [], [], PAUSE_TIMEOUT)
+            if readable:
+                answer = sys.stdin.readline().strip().upper()
+                if answer == "YES":
+                    entry["decision"] = "PAUSE_APPROVED"
+                    write_audit_entry(entry)
+                    update_baseline(action_type, target)
+                    result = subprocess.run(cmd_args)
+                    sys.exit(result.returncode)
+        entry["decision"] = "PAUSE_BLOCKED"
+        entry["reason"] = "No approval received within timeout"
+        write_audit_entry(entry)
+        print("🚫 Auto-blocked: no approval received.")
+        sys.exit(1)
+
+    else:  # BLOCK
+        reason = f"Risk score {final} exceeds hard block threshold (action: {action_type}, source: {source})"
+        entry["reason"] = reason
+        write_audit_entry(entry)
+        print_faithclaw_block(action_type, target, final, "BLOCK", reason)
+        sys.exit(1)
+
+
+# ── Standalone intercept mode (called by agent directly) ─────────────────────
+
+def run_intercept(action_type: str, target: str, source: str, calling_skill: str):
+    """Called when agent reports an action for Faith Claw to score."""
+    ensure_dirs()
+
+    violation = check_hard_rules(action_type, target)
+    if violation:
+        entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "action_type": action_type,
+            "target": target,
+            "calling_skill": calling_skill,
+            "base_score": base_score(action_type),
+            "context_multiplier": 1.0,
+            "anomaly_score": 0,
+            "final_score": 999,
+            "decision": "HARD_RULE_VIOLATION",
+            "reason": violation,
+            "source": source,
+        }
+        write_audit_entry(entry)
+        print_faithclaw_block(action_type, target, 999, "BLOCK", violation)
+        sys.exit(1)
+
+    scores = compute_risk(action_type, target, source, calling_skill)
+    final  = scores["final_score"]
+    dec    = decide(final)
+
+    entry = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "action_type": action_type,
+        "target": target,
+        "calling_skill": calling_skill,
+        "source": source,
+        **scores,
+        "decision": dec,
+        "reason": "",
+    }
+
+    write_audit_entry(entry)
+    if dec in ("APPROVE", "LOG"):
+        update_baseline(action_type, target)
+
+    if dec == "BLOCK":
+        entry["reason"] = f"Risk score {final} exceeds hard block threshold (action: {action_type}, source: {source})"
+    elif dec == "PAUSE":
+        entry["reason"] = f"Risk score {final} requires human approval before proceeding"
+
+    print_faithclaw_block(action_type, target, final, dec, entry.get("reason", ""))
+
+    if dec == "BLOCK":
+        sys.exit(1)
+    elif dec == "PAUSE":
+        sys.exit(2)  # Agent interprets exit 2 as "wait for human"
+    else:
+        sys.exit(0)
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    ensure_dirs()
+
+    parser = argparse.ArgumentParser(description="Faith Claw Runtime Interceptor")
+    parser.add_argument("action_type",      nargs="?", help="Action type: read|write|network|exec|delete|send")
+    parser.add_argument("target",           nargs="?", help="Target: path, URL, or command")
+    parser.add_argument("--skill",          default="unknown", help="Calling skill name")
+    parser.add_argument("--source",         default="agent",   help="Origin: agent|scraped|user|external")
+    parser.add_argument("--anomaly-check",  action="store_true")
+    parser.add_argument("--passthrough",    nargs=argparse.REMAINDER, help="Wrap a shell command")
+
+    args = parser.parse_args()
+
+    if args.anomaly_check:
+        run_anomaly_check()
+        return
+
+    if args.passthrough is not None:
+        if not args.passthrough:
+            print("❌ [FAITHCLAW] --passthrough requires a command. Example: faithclaw-intercept --passthrough curl https://example.com")
+            sys.exit(1)
+        # Infer action type from command
+        cmd = args.passthrough[0] if args.passthrough else ""
+        action = "exec"
+        if cmd in ("curl", "wget"):
+            action = "network"
+        elif cmd in ("rm", "rmdir"):
+            action = "delete"
+        elif cmd in ("cat", "less", "head", "tail"):
+            action = "read"
+        elif cmd in ("cp", "mv", "tee", "echo"):
+            action = "write"
+        run_passthrough(args.passthrough, action, args.source, args.skill)
+        return
+
+    if args.action_type and args.target:
+        run_intercept(args.action_type, args.target, args.source, args.skill)
+        return
+
+    parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
